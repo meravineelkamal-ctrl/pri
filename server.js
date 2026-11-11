@@ -29,14 +29,17 @@ app.disable("x-powered-by");
 app.use(express.urlencoded({ extended: false, limit: "10kb" }));
 app.use(express.json({ limit: "10kb" }));
 
-const defaultWebsiteOrigin = "https://winter-heart-fab3.meravineelkamal.workers.dev";
-const configuredWebsiteOrigins = (process.env.WEBSITE_ORIGIN || defaultWebsiteOrigin)
+const defaultWebsiteOrigins = [
+  "https://winter-heart-fab3.meravineelkamal.workers.dev",
+  "https://neelkamal.shop"
+];
+const configuredWebsiteOrigins = (process.env.WEBSITE_ORIGIN || defaultWebsiteOrigins[0])
   .split(",")
   .map(origin => origin.trim())
   .filter(Boolean)
   .map(origin => new URL(origin).origin);
-const allowedWebsiteOrigins = new Set([defaultWebsiteOrigin, ...configuredWebsiteOrigins]);
-const websiteOrigin = configuredWebsiteOrigins[0] || defaultWebsiteOrigin;
+const allowedWebsiteOrigins = new Set([...defaultWebsiteOrigins, ...configuredWebsiteOrigins]);
+const websiteOrigin = configuredWebsiteOrigins[0] || defaultWebsiteOrigins[0];
 app.use((req, res, next) => {
   const origin = req.get("origin");
   if (origin && !allowedWebsiteOrigins.has(origin)) {
