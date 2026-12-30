@@ -1,3 +1,4 @@
+const crypto = require("node:crypto");
 const express = require("express");
 const { cert, getApps, initializeApp } = require("firebase-admin/app");
 const { getAuth } = require("firebase-admin/auth");
@@ -25,13 +26,74 @@ if (getApps().length === 0) {
 
 const db = getFirestore();
 const app = express();
+app.set("trust proxy", 1);
 app.disable("x-powered-by");
+
+// Hardened HTTP security headers on every API response
+app.use((req, res, next) => {
+  res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains; preload");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("Cache-Control", "no-store");
+  res.setHeader("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'");
+  res.setHeader("X-Permitted-Cross-Domain-Policies", "none");
+  next();
+});
+
+// Bounded in-memory sliding-window rate limiter (zero external dependencies)
+function createRateLimiter({ windowMs, max, keyFn = req => req.ip || "unknown" }) {
+  const buckets = new Map();
+  const MAX_BUCKETS = 5000;
+  return (req, res, next) => {
+    const now = Date.now();
+    const key = String(keyFn(req)).slice(0, 128);
+    let entry = buckets.get(key);
+    if (!entry || entry.resetAt <= now) {
+      if (buckets.size >= MAX_BUCKETS) {
+        for (const [k, v] of buckets) {
+          if (v.resetAt <= now) buckets.delete(k);
+        }
+        if (buckets.size >= MAX_BUCKETS) buckets.clear();
+      }
+      entry = { count: 1, resetAt: now + windowMs };
+      buckets.set(key, entry);
+      return next();
+    }
+    entry.count += 1;
+    if (entry.count > max) {
+      const retryAfter = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+      res.setHeader("Retry-After", String(retryAfter));
+      return res.status(429).json({ error: "Too many requests. Please wait a moment and try again." });
+    }
+    return next();
+  };
+}
+
+const createOrderIpLimiter = createRateLimiter({ windowMs: 60_000, max: 12 });
+const orderStatusIpLimiter = createRateLimiter({ windowMs: 60_000, max: 45 });
+const webhookIpLimiter = createRateLimiter({ windowMs: 60_000, max: 60 });
+const healthIpLimiter = createRateLimiter({ windowMs: 60_000, max: 60 });
+
 app.use(express.urlencoded({ extended: false, limit: "10kb" }));
 app.use(express.json({ limit: "10kb" }));
 
+// Reject malformed JSON cleanly without leaking stack traces
+app.use((err, req, res, next) => {
+  if (err && err.type === "entity.parse.failed") {
+    res.status(400).json({ error: "Invalid JSON payload" });
+    return;
+  }
+  if (err && err.type === "entity.too.large") {
+    res.status(413).json({ error: "Payload too large" });
+    return;
+  }
+  next(err);
+});
+
 const defaultWebsiteOrigins = [
-  "https://winter-heart-fab3.meravineelkamal.workers.dev",
-  "https://neelkamal.shop"
+  "https://neelkamal.shop",
+  "https://winter-heart-fab3.meravineelkamal.workers.dev"
 ];
 const configuredWebsiteOrigins = (process.env.WEBSITE_ORIGIN || defaultWebsiteOrigins[0])
   .split(",")
@@ -40,6 +102,7 @@ const configuredWebsiteOrigins = (process.env.WEBSITE_ORIGIN || defaultWebsiteOr
   .map(origin => new URL(origin).origin);
 const allowedWebsiteOrigins = new Set([...defaultWebsiteOrigins, ...configuredWebsiteOrigins]);
 const websiteOrigin = configuredWebsiteOrigins[0] || defaultWebsiteOrigins[0];
+
 app.use((req, res, next) => {
   const origin = req.get("origin");
   if (origin && !allowedWebsiteOrigins.has(origin)) {
@@ -51,6 +114,7 @@ app.use((req, res, next) => {
     res.setHeader("Vary", "Origin");
     res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type");
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    res.setHeader("Access-Control-Max-Age", "600");
   }
   if (req.method === "OPTIONS") {
     res.sendStatus(204);
@@ -67,25 +131,37 @@ async function verifyUser(req, res) {
     return null;
   }
   try {
-    return await getAuth().verifyIdToken(match[1]);
+    return await getAuth().verifyIdToken(match[1], true);
   } catch (error) {
     res.status(401).json({ error: "Invalid or expired sign-in" });
     return null;
   }
 }
 
-app.get("/health", (req, res) => {
+app.get("/health", healthIpLimiter, (req, res) => {
   res.status(200).json({ status: "ok" });
 });
 
-app.post("/api/create-order", async (req, res) => {
+app.post("/api/create-order", createOrderIpLimiter, async (req, res) => {
   const user = await verifyUser(req, res);
   if (!user) return;
 
   const rawBookIds = req.body?.bookIds;
-  if (!Array.isArray(rawBookIds) || rawBookIds.length < 1 || rawBookIds.length > 10
-    || rawBookIds.some(id => typeof id !== "string" || !id || id.includes("/") || id.length > 128)
-    || new Set(rawBookIds).size !== rawBookIds.length) {
+  if (
+    !Array.isArray(rawBookIds) ||
+    rawBookIds.length < 1 ||
+    rawBookIds.length > 10 ||
+    rawBookIds.some(
+      id =>
+        typeof id !== "string" ||
+        !id ||
+        id.includes("/") ||
+        id.includes("..") ||
+        id.length > 128 ||
+        !/^[a-zA-Z0-9_-]+$/.test(id)
+    ) ||
+    new Set(rawBookIds).size !== rawBookIds.length
+  ) {
     res.status(400).json({ error: "Select between 1 and 10 valid books" });
     return;
   }
@@ -93,19 +169,23 @@ app.post("/api/create-order", async (req, res) => {
   try {
     const bookSnapshots = await Promise.all(rawBookIds.map(id => db.collection("books").doc(id).get()));
     const fileSnapshots = await Promise.all(rawBookIds.map(id => db.collection("bookFiles").doc(id).get()));
-    if (bookSnapshots.some(snapshot => !snapshot.exists || snapshot.data().active === false)
-      || fileSnapshots.some(snapshot => !snapshot.exists)) {
+    if (
+      bookSnapshots.some(snapshot => !snapshot.exists || snapshot.data().active === false) ||
+      fileSnapshots.some(snapshot => !snapshot.exists)
+    ) {
       res.status(400).json({ error: "One or more selected books are unavailable" });
       return;
     }
 
     const amount = bookSnapshots.reduce((total, snapshot) => {
       const price = Number(snapshot.data().price);
-      if (!Number.isFinite(price) || price <= 0) throw new Error("INVALID_BOOK_PRICE");
+      if (!Number.isFinite(price) || price <= 0 || price > 100000) {
+        throw new Error("INVALID_BOOK_PRICE");
+      }
       return total + price;
     }, 0);
     const roundedAmount = Math.round(amount * 100) / 100;
-    const orderId = `KK-${require("node:crypto").randomUUID()}`;
+    const orderId = `KK-${crypto.randomUUID()}`;
     const orderRef = db.collection("orders").doc(orderId);
     await orderRef.create({
       uid: user.uid,
@@ -116,7 +196,10 @@ app.post("/api/create-order", async (req, res) => {
     });
 
     try {
-      const redirectOrigin = req.get("origin") || websiteOrigin;
+      const requestOrigin = req.get("origin");
+      const redirectOrigin = requestOrigin && allowedWebsiteOrigins.has(requestOrigin)
+        ? requestOrigin
+        : websiteOrigin;
       const redirectUrl = new URL("/", redirectOrigin);
       redirectUrl.searchParams.set("payment_return", "1");
       redirectUrl.searchParams.set("order_id", orderId);
@@ -148,9 +231,11 @@ app.post("/api/create-order", async (req, res) => {
       } catch (error) {
         throw new Error("INVALID_PAYMENT_URL");
       }
-      if (providerResult.status !== true
-        || parsedPaymentUrl.protocol !== "https:"
-        || !(parsedPaymentUrl.hostname === "tranzupi.com" || parsedPaymentUrl.hostname.endsWith(".tranzupi.com"))) {
+      if (
+        providerResult.status !== true ||
+        parsedPaymentUrl.protocol !== "https:" ||
+        !(parsedPaymentUrl.hostname === "tranzupi.com" || parsedPaymentUrl.hostname.endsWith(".tranzupi.com"))
+      ) {
         throw new Error("TRANZUPI_ORDER_REJECTED");
       }
 
@@ -168,7 +253,7 @@ app.post("/api/create-order", async (req, res) => {
     } catch (error) {
       await orderRef.update({
         status: "create_failed",
-        failureReason: error.message.slice(0, 120),
+        failureReason: String(error.message || "UNKNOWN").slice(0, 120),
         updatedAt: FieldValue.serverTimestamp()
       });
       throw error;
@@ -183,7 +268,7 @@ app.post("/api/create-order", async (req, res) => {
   }
 });
 
-app.get("/api/order-status/:orderId", async (req, res) => {
+app.get("/api/order-status/:orderId", orderStatusIpLimiter, async (req, res) => {
   const user = await verifyUser(req, res);
   if (!user) return;
   const orderId = req.params.orderId;
@@ -204,11 +289,16 @@ app.get("/api/order-status/:orderId", async (req, res) => {
   }
 });
 
-app.post("/api/webhook", async (req, res) => {
+app.post("/api/webhook", webhookIpLimiter, async (req, res) => {
   const orderId = String(req.body?.order_id || "").trim();
   const callbackAmount = Number(req.body?.amount);
-  if (!orderId || orderId.length > 128 || orderId.includes("/")
-    || !Number.isFinite(callbackAmount) || callbackAmount <= 0) {
+  if (
+    !orderId ||
+    orderId.length > 128 ||
+    !/^KK-[\w-]{1,100}$/.test(orderId) ||
+    !Number.isFinite(callbackAmount) ||
+    callbackAmount <= 0
+  ) {
     res.status(400).send("Invalid order_id or amount");
     return;
   }
@@ -250,21 +340,27 @@ app.post("/api/webhook", async (req, res) => {
       const order = orderSnapshot.data();
       if (order.status === "paid") return;
       const bookIds = Array.isArray(order.bookIds) ? order.bookIds : [order.bookId];
-      if (order.status !== "pending"
-        || typeof order.uid !== "string"
-        || bookIds.length < 1
-        || bookIds.length > 10
-        || bookIds.some(bookId => typeof bookId !== "string" || !bookId || bookId.includes("/"))
-        || !Number.isFinite(Number(order.amount))
-        || Math.abs(Number(order.amount) - verifiedAmount) > 0.01) {
+      if (
+        order.status !== "pending" ||
+        typeof order.uid !== "string" ||
+        bookIds.length < 1 ||
+        bookIds.length > 10 ||
+        bookIds.some(bookId => typeof bookId !== "string" || !bookId || bookId.includes("/")) ||
+        !Number.isFinite(Number(order.amount)) ||
+        Math.abs(Number(order.amount) - verifiedAmount) > 0.01
+      ) {
         throw new Error("ORDER_MISMATCH");
       }
 
-      const bookAndFileSnapshots = await Promise.all(bookIds.flatMap(bookId => [
-        transaction.get(db.collection("books").doc(bookId)),
-        transaction.get(db.collection("bookFiles").doc(bookId))
-      ]));
-      if (bookAndFileSnapshots.some(snapshot => !snapshot.exists)) throw new Error("BOOK_UNAVAILABLE");
+      const bookAndFileSnapshots = await Promise.all(
+        bookIds.flatMap(bookId => [
+          transaction.get(db.collection("books").doc(bookId)),
+          transaction.get(db.collection("bookFiles").doc(bookId))
+        ])
+      );
+      if (bookAndFileSnapshots.some(snapshot => !snapshot.exists)) {
+        throw new Error("BOOK_UNAVAILABLE");
+      }
 
       transaction.update(orderRef, {
         status: "paid",
@@ -272,8 +368,7 @@ app.post("/api/webhook", async (req, res) => {
         utr: String(req.body?.utr || "").slice(0, 64)
       });
       bookIds.forEach(bookId => {
-        const purchaseRef = db.collection("users").doc(order.uid)
-          .collection("purchases").doc(bookId);
+        const purchaseRef = db.collection("users").doc(order.uid).collection("purchases").doc(bookId);
         transaction.set(purchaseRef, {
           bookId,
           orderId,
@@ -293,6 +388,15 @@ app.post("/api/webhook", async (req, res) => {
     console.error("TranzUPI webhook processing failed:", error.message);
     res.status(500).send("Webhook processing failed");
   }
+});
+
+app.use((req, res) => {
+  res.status(404).json({ error: "Not found" });
+});
+
+app.use((err, req, res, next) => {
+  console.error("Unhandled server error:", err?.message || err);
+  res.status(500).json({ error: "Internal server error" });
 });
 
 const port = Number(process.env.PORT) || 10000;
